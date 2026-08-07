@@ -12,6 +12,10 @@ parameters). You navigate directories and download files by URL.
 > Sanity check that anchors the whole dataset: `dly-0-203-0-11521-TMA.csv` (Dobřichovice) contains
 > `2012-08-20 → 40.4 °C`, which is the official Czech national temperature record. The data is the
 > real thing.
+>
+> 📁 **Real trimmed samples of every file type described here live in [`fixtures/`](fixtures/)** —
+> index HTML, both CSV shapes, both recent-JSON layouts, and the full station list. Code and test
+> against those when the portal is not reachable.
 
 ---
 
@@ -49,6 +53,28 @@ publish that country-wide daily record series as a ready-made file.
 Filtering on `0-20000-0` keeps 41 of 555 stations and **throws away Praha-Klementinum
 (`0-203-0-11514`), the 1775-onwards series that defines the start of measurement.** Match on the
 element suffix (`-TMA.csv`), never on the ID prefix.
+
+---
+
+## Reading the directory listings
+
+There is no file manifest — you discover files by scraping the autoindex. It is **nginx**, not
+Apache, which matters if you write a regex against it:
+
+```html
+<a href="dly-0-20000-0-11406-TMA.csv">dly-0-20000-0-11406-TMA.csv</a>    16-Feb-2026 17:36    2469749
+<a href="11/">11/</a>                                                    05-Jan-2026 08:03           -
+```
+
+- **Lines end `\r\n`.** A `$`-anchored regex without `re.M`/`\r?` handling silently matches nothing.
+- **Take the filename from `href`, not the link text** — nginx truncates long display text with `..`
+  while the href stays complete.
+- Directories are the entries whose `href` ends in `/`, with `-` in the size column.
+- The trailing column is the size in bytes; the timestamp format is `%d-%b-%Y %H:%M` in C locale
+  (English month abbreviations regardless of your locale).
+- Every listing starts with a `<a href="../">../</a>` entry — skip it.
+
+Samples: [`fixtures/index/`](fixtures/index/).
 
 ---
 
@@ -183,6 +209,46 @@ climatological day, so a value you compute here will not always equal the publis
 
 ---
 
+## Missing data has two distinct forms
+
+This is the single most likely source of a silent bug, because both forms occur in the same file.
+
+| Form | How it looks | Why |
+|---|---|---|
+| **Present but null** | row exists, `VALUE`/`VAL` empty, `QUALITY = 4.0` | station was operating, reported nothing that day |
+| **Absent entirely** | no row at all for that date | station was not operating in that period |
+
+Cheb (`0-20000-0-11406`) shows both, adjacently — its file jumps straight from 1919 to 1955:
+
+```
+0-20000-0-11406,TMA,20:00,1919-12-31T20:00Z,2.2,,0.0,     ← then 35 years with no rows at all
+0-20000-0-11406,TMA,20:00,1955-01-01T20:00Z,,,4.0,        ← row present, value empty
+```
+
+45 869 rows across 58 653 calendar days: **12 784 days have no row.** Praha-Klementinum
+(`0-203-0-11514`) is the opposite — 91 676 rows for 91 676 days, perfectly contiguous since 1775.
+
+Consequences for the loader:
+
+- Never `reindex()` onto a full date range and assume rows exist; never `dropna()` and assume
+  you've covered it. Handle both.
+- For a country-wide daily maximum this is mostly harmless — you're taking a max across stations, so
+  absent stations just don't contribute. It matters for per-station coverage stats and for any
+  "how many stations reported on day D" denominator.
+- **There are no duplicate `(station, date)` pairs within a single file** (verified on three
+  stations spanning 1775–2025), including across relocation boundaries. De-duplication is only
+  needed where the historical and recent trees overlap.
+
+Other properties worth asserting on:
+
+- `FLAG` is **empty for 100% of TMA rows** in every station sampled — so `meta3.csv` is effectively
+  dead weight for this project. Don't build a join against it without checking it earns its place.
+- `TIMEFUNC`/`VTYPE` is always `20:00` for TMA.
+- Observed value range across the sampled stations: **−21.5 … 40.4 °C**. Anything outside roughly
+  −45 … 45 is a parsing error, not weather.
+
+---
+
 ## Metadata — what each file actually contains
 
 `meta3` and `meta4` are **not** what the earlier draft of this document claimed. There is no
@@ -232,8 +298,13 @@ nepoužívat,`) — the file is not valid CSV. Read it with `sep=None`/manual sp
 or just hard-code the six codes above.
 
 **Recommended filter for the record series:** keep `QUALITY in {0, 3, 5}` (good, estimated,
-not-yet-QC'd — the last one is unavoidable for the recent tail), drop `1`, `2` and `4`. Anything
-that would set a new national record deserves a manual look regardless of its code.
+not-yet-QC'd — the last one is unavoidable for the recent tail), drop `1` and `2`. Code `4` needs
+no explicit rule: those rows always carry an empty `VALUE` and fall out with any numeric coercion.
+Anything that would set a new national record deserves a manual look regardless of its code.
+
+Observed distribution on three full station histories (147 317 rows): `0` 91.9 %, `4` 7.0 %,
+`3` 1.1 %, and no `1`, `2` or `5` at all — `5` appears only on the freshest days in the `recent/`
+tree, before QC has run.
 
 ---
 
@@ -258,8 +329,12 @@ that would set a new national record deserves a manual look regardless of its co
 4. Scrape `recent/data/daily/` plus `recent/data/daily/01..12/`, take `^dly-.+-\d{6}\.json$`,
    filter rows to `ELEMENT == "TMA"`. Parse `YYYYMM` from the filename, not the directory.
 5. Concatenate; de-duplicate on `(station, date)` preferring the historical (QC'd) value.
-6. Filter on `QUALITY`, then `groupby(date)` with `idxmax` so each national daily record keeps its
-   station id — join back to `meta1` for the station name.
+6. Drop empty values, filter on `QUALITY`, then `groupby(date)` with `idxmax` so each national
+   daily record keeps its station id — join back to `meta1` for the station name.
+
+Every step above can be developed and tested offline against [`fixtures/`](fixtures/): step 1–2
+against `fixtures/metadata/`, step 3–4 against `fixtures/index/` plus the sample CSV/JSON files.
+Only the bulk download itself needs the network.
 
 **Caveats worth handling explicitly.** The station network grows enormously over time (a handful of
 stations in the 1800s vs. ~330 today), so a "national daily maximum" is *not* comparable across the
