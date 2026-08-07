@@ -2,17 +2,16 @@
 
 Goal: **daily highest measured air temperature in Czechia, from the start of measurement up to today.**
 
-Source: <https://opendata.chmi.cz> — a plain Apache autoindex file tree (no REST API, no query
+Source: <https://opendata.chmi.cz> — a plain nginx autoindex file tree (no REST API, no query
 parameters). You navigate directories and download files by URL.
 
-> ⚠️ **Verification status.** This session's sandbox has no outbound network access to
-> `opendata.chmi.cz` (egress policy blocks it, and the fetch tool returned 403 for every host),
-> so the tree below was reconstructed from indexed directory listings and CHMI documentation
-> rather than by downloading the files. Paths, directory structure and file-naming patterns are
-> corroborated by several independent listings; items marked **(unverified)** — mainly exact CSV
-> column layout and update cadence — should be confirmed with the snippet in
-> [Verify before building](#verify-before-building). Nothing below is guesswork about *which*
-> dataset to use; that part is solid.
+> ✅ **Verified 2026-08-07** against the live portal: every path, file-naming pattern, CSV header,
+> JSON schema and date range below was confirmed by actually downloading the files. Counts and
+> cut-off dates are a snapshot of that day and will drift.
+>
+> Sanity check that anchors the whole dataset: `dly-0-203-0-11521-TMA.csv` (Dobřichovice) contains
+> `2012-08-20 → 40.4 °C`, which is the official Czech national temperature record. The data is the
+> real thing.
 
 ---
 
@@ -20,18 +19,36 @@ parameters). You navigate directories and download files by URL.
 
 Use **two** datasets and concatenate them:
 
-| Purpose | Path | Format |
-|---|---|---|
-| Bulk history (start of measurement → last refresh) | `meteorology/climate/historical_csv/data/daily/temperature/dly-0-20000-0-<STATION>-TMA.csv` | CSV, one file per station |
-| The recent tail (last refresh → today) | `meteorology/climate/recent/data/daily/…` | JSON, per station per month |
+| Purpose | Path | Format | Covers (as of 2026-08-07) |
+|---|---|---|---|
+| Bulk history | `meteorology/climate/historical_csv/data/daily/temperature/dly-<WSI>-TMA.csv` | CSV, one file per station | 1775-01-01 → **2025-12-31** |
+| The recent tail | `meteorology/climate/recent/data/daily/[MM/]dly-<WSI>-<YYYYMM>.json` | JSON, per station per month | **2025-08-01 → yesterday** |
 
 `TMA` = *maximální teplota vzduchu* (daily maximum air temperature, °C). This is exactly the
-pre-processed element we want — CHMI has already reduced the sub-daily measurements to one
-daily maximum per station per day, so no aggregation from 10-minute data is needed.
+pre-processed element we want — CHMI has already reduced the sub-daily measurements to one daily
+maximum per station per day, so **no aggregation from hourly/10-minute data is needed.**
 
-To get **"the highest temperature measured in Czechia on day D"**, download `TMA` for all
-stations and take the per-day maximum across stations (`df.groupby("date")["value"].max()`).
-CHMI does not publish that country-wide daily record series as a ready-made file.
+The two ranges overlap (Aug–Dec 2025), so there is no gap; the freshest closed day is **D-1**
+(published around 00:45 UTC). Only today itself is missing, and `now/` covers that if you want it.
+
+To get **"the highest temperature measured in Czechia on day D"**, download `TMA` for all stations
+and take the per-day maximum across stations (`df.groupby("date")["value"].max()`). CHMI does not
+publish that country-wide daily record series as a ready-made file.
+
+---
+
+## ⚠️ The one thing that will silently break your pipeline
+
+**There are two WIGOS ID families, not one.**
+
+| Prefix | Count (TMA files) | What it is |
+|---|---|---|
+| `0-20000-0-<wmo>` | 41 | synoptic stations with a WMO number (`11406` Cheb, `11414`, `11423`, …) |
+| `0-203-0-<nnnnnnnnnnn>` | 514 | the national climate network (`11514` Praha-Klementinum, `11521` Dobřichovice, `10102027001`, …) |
+
+Filtering on `0-20000-0` keeps 41 of 555 stations and **throws away Praha-Klementinum
+(`0-203-0-11514`), the 1775-onwards series that defines the start of measurement.** Match on the
+element suffix (`-TMA.csv`), never on the ID prefix.
 
 ---
 
@@ -43,11 +60,11 @@ opendata.chmi.cz/
 ├── hydrology/
 └── meteorology/
     └── climate/
-        ├── Klimatologicka_data_popis.pdf   ← the documentation. Read this first.
+        ├── Klimatologicka_data_popis.pdf   ← the documentation (636 kB)
         ├── historical/          # older JSON layout, one file per station, all elements
         ├── historical_csv/      # ★ CSV by element — what we want
-        ├── recent/              # rolling recent months (JSON)
-        └── now/                 # last few days, 10-minute resolution (JSON)
+        ├── recent/              # rolling 13 months (JSON)
+        └── now/                 # last 3 days, 10-minute resolution (JSON)
 ```
 
 ### 1. `historical_csv/` — the bulk history ★
@@ -55,139 +72,200 @@ opendata.chmi.cz/
 ```
 meteorology/climate/historical_csv/
 ├── data/
-│   ├── 10min/
-│   ├── 1hour/
-│   ├── daily/
-│   │   └── temperature/
-│   │       ├── dly-0-20000-0-11406-T.csv     # daily mean air temperature
-│   │       ├── dly-0-20000-0-11406-TMA.csv   # ★ daily MAXIMUM air temperature
-│   │       ├── dly-0-20000-0-11406-TMI.csv   #   daily minimum air temperature
-│   │       └── …  (one triple per station)
-│   ├── monthly/
-│   │   ├── air_pressure/ humidity/ precipitation/ radiation/ snow/
-│   │   ├── soil_temperature/ sunshine/ temperature/ wind/
-│   ├── phenomena/
-│   └── yearly/
+│   ├── 10min/  1hour/  monthly/  phenomena/  yearly/
+│   └── daily/
+│       ├── air_pressure/ cloudiness/ evaporation/ humidity/ precipitation/
+│       ├── radiation/ snow/ soil_temperature/ sunshine/ wind/
+│       └── temperature/          # 2516 files, 5 elements × ~555 stations
+│           ├── dly-0-20000-0-11406-T.csv        # daily mean air temperature
+│           ├── dly-0-20000-0-11406-TMA.csv      # ★ daily MAXIMUM air temperature
+│           ├── dly-0-20000-0-11406-TMI.csv      #   daily minimum
+│           ├── dly-0-20000-0-11406-TMInoc.csv   #   nocturnal minimum
+│           ├── dly-0-20000-0-11406-TPM.csv      #   ground minimum, 5 cm
+│           └── dly-0-203-0-11514-TMA.csv        #   ← Klementinum, note the other prefix
 └── metadata/
-    ├── meta1.csv   # station master list (id, name, coordinates, elevation, open/close dates)
-    ├── meta2.csv   # which elements each station reports, with date ranges  (largest file, ~7.5 MB)
-    ├── meta3.csv   # element code dictionary (small)
-    └── meta4.csv   # flag / quality-code dictionary (small)
+    ├── meta1.csv   # station master list                      (530 kB)
+    ├── meta2.csv   # which elements each station reports       (7.3 MB)
+    ├── meta3.csv   # FLAG dictionary                           (1.2 kB)
+    └── meta4.csv   # QUALITY dictionary                        (238 B)
 ```
 
-**File naming.** `dly-0-20000-0-<STATION>-<ELEMENT>.csv`
+**File naming.** `dly-<WSI>-<ELEMENT>.csv`, where `<WSI>` is the full WIGOS identifier including
+its prefix (see the warning above). `dly` = daily step; `10m`, `1h`, `mly`, `yr` exist for the
+other steps.
 
-- `dly` — daily step (`10m`, `1h`, `mly`, `yr` exist for the other steps).
-- `0-20000-0-<nnnnn>` — the station's **WIGOS identifier**; the trailing block (`11406`, `11414`,
-  `11423`, `11433`, …) is the familiar CHMI/WMO station number.
-- `<ELEMENT>` — `TMA` for our purpose.
-
-**Coverage.** Per-station, back to that station's start of measurement — the longest Czech series
-(e.g. Praha-Klementinum) reach into the 18th/19th century, most stations start much later. Use
-`meta1.csv` / `meta2.csv` to know each station's real span instead of assuming.
-
-**Freshness.** This tree is refreshed in batches, not daily — the listings show directory
-timestamps like *11-Apr-2025* for `historical_csv/` and *21-Jul-2025* for the metadata. Treat it
-as "everything up to a cut-off some weeks/months back". **(unverified: exact cadence)**
-
-**Why this one and not `historical/`:** `historical/` (`data/daily/dly-0-20000-0-<STATION>.json`)
-holds all elements for a station in one JSON blob — more parsing, more download, same numbers.
-The `_csv` tree is split by element, so a `TMA` fetch pulls only the column we care about.
-
-### 2. `recent/` — closing the gap to today
+**The CSV format — verified, and not what you would guess:**
 
 ```
-meteorology/climate/recent/
-├── data/
-│   ├── 10min/
-│   ├── daily/        # dly-0-20000-0-<STATION>-<YYYYMM>.json  (per station, per month)
-│   ├── phenomena/    # ph-0-20000-0-<STATION>-<YYYYMM>.json
-│   └── …
-└── metadata/
+STATION,ELEMENT,TIMEFUNC,DT,VALUE,FLAG,QUALITY,
+0-20000-0-11406,TMA,20:00,1865-06-01T20:00Z,21.0,,0.0,
+0-20000-0-11406,TMA,20:00,1865-06-18T20:00Z,12.8,,3.0,
 ```
 
-Same daily elements as the historical tree (including `TMA`), chunked by month in JSON, kept
-current. This is what you append to the historical CSVs to reach today.
-**(unverified: whether the daily files sit directly in `daily/` or under `01/`…`12/` month
-subdirectories — one listing suggested month subfolders. Check the index before hard-coding.)**
+- **Comma**-separated, not semicolon.
+- Header on line 1, **no metadata preamble** — plain `pd.read_csv(path)` works.
+- **ASCII / UTF-8**, no CP1250 problem (station names live in the metadata, not the data files).
+- Every line ends with a trailing comma → pandas invents an unnamed 8th column. Use
+  `usecols=["STATION", "DT", "VALUE", "FLAG", "QUALITY"]` or drop it afterwards.
+- `DT` is an ISO timestamp whose **time part is the reading schedule, not the time of the maximum**
+  (`20:00Z` = the 20:00 climatological-day convention). Take `DT.str[:10]` as the date.
+- `VALUE` is °C with one decimal; empty for missing days.
+- `QUALITY` is a float code, decoded by `meta4.csv` (see below).
 
-### 3. `now/` — only if you need intraday
+**Coverage.** Per-station, back to that station's start of measurement. Longest series:
+Praha-Klementinum from **1775-01-01**; Cheb from 1865-06-01; most stations start in the 20th
+century. The series end uniformly at **2025-12-31**.
+
+**Freshness.** Refreshed in whole-year batches, roughly annually — the current files are stamped
+16-Feb-2026 and stop at 2025-12-31. Treat this tree as "everything up to the end of last year" and
+get the rest from `recent/`.
+
+**Download volume.** 555 `TMA` CSVs, **365 MB** total. Files change once a year, so cache to disk.
+
+**Why this one and not `historical/`:** `historical/` holds all elements for a station in one JSON
+blob — more parsing, more download, same numbers. The `_csv` tree is split by element, so a `TMA`
+fetch pulls only the column we care about.
+
+### 2. `recent/` — closing the gap to today ★
 
 ```
-meteorology/climate/now/
-├── data/       # 10m-0-20000-0-<STATION>-<YYYYMMDD>.json   (10-minute observations, last few days)
-└── metadata/   # meta1-<YYYYMMDD>.json, meta2-<YYYYMMDD>.json, …
+meteorology/climate/recent/data/daily/
+├── 01/ … 12/                              # previous months, one dir per calendar month
+│   └── dly-0-20000-0-11406-202607.json
+└── dly-0-20000-0-11406-202608.json        # the CURRENT month, loose in daily/
 ```
 
-Raw 10-minute values, a few days deep. Needed only if you want *today's* running maximum before
-CHMI publishes the closed daily `TMA` — you would take the max over the day's 10-minute records
-yourself. Note that a true daily maximum is measured over a defined climatological day, so a
-value you compute from `now/` will not always equal the official `TMA` for that date.
+**Both layouts are live at once** — this is the part DATA.md previously flagged as unverified. The
+month in progress sits directly in `daily/`; each completed month sits in its numbered
+subdirectory. The subdirectories are a **13-month rolling window**: on 2026-08-07, `08/` held
+`202508` … `12/` held `202512`, `01/`–`07/` held `202601`–`202607`, and `202608` was loose. The
+year is only recoverable from the filename, never from the directory name — always parse `YYYYMM`
+out of the filename.
+
+**758 station-files per month** — more stations than the historical tree has, of which ~330
+actually report `TMA`.
+
+**The JSON schema:**
+
+```json
+{
+  "zaznamID": "…", "datovyZdrojID": "meteorologie", "datovyTokID": "Open.Data.1D",
+  "datumVytvoreni": "2026-08-07T00:46:36.735Z", "verzeDat": "1.0",
+  "data": { "type": "DataCollection", "data": {
+      "header": "STATION,ELEMENT,VTYPE,DT,VAL,FLAG,QUALITY",
+      "values": [
+        ["0-20000-0-11406", "TMA", "20:00", "2026-08-04T20:00:00Z", 36.1, "", 0.0],
+        ["0-20000-0-11406", "TMA", "20:00", "2026-08-06T20:00:00Z", 29.4, "", 5.0]
+      ] } }
+}
+```
+
+- Payload is at `data.data.values`, a list of positional arrays; column names are a
+  **comma-joined string** in `data.data.header`, not a JSON object.
+- Same seven columns as the CSV but **renamed**: `TIMEFUNC → VTYPE`, `VALUE → VAL`. Normalise on
+  load if you want one schema.
+- **All elements share one file** (`API30`, `Casmax`, `T`, `TMA`, `TMI`, `SRA`, `SCE`, …) — filter
+  `row[1] == "TMA"` yourself. A station-month is ~350 rows / ~25 kB.
+- `DT` has full seconds (`…T20:00:00Z`) where the CSV omits them (`…T20:00Z`). Parse leniently.
+- Fresh values often carry `QUALITY = 5.0` ("quality unknown") because QC has not run yet; the same
+  day re-published in the historical tree later usually becomes `0.0`.
+
+### 3. `now/` — only if you want *today*
+
+```
+meteorology/climate/now/data/10m-0-20000-0-<STATION>-<YYYYMMDD>.json
+```
+
+10-minute observations, **3 days deep, synoptic stations only** (41 × `0-20000-0-…`, no
+`0-203-0-…`). The current day's file is rewritten roughly every 15 minutes. Needed only for a
+running maximum before CHMI closes the day. Note that an official `TMA` is measured over a defined
+climatological day, so a value you compute here will not always equal the published `TMA`.
 
 ---
 
-## Element codes
+## Metadata — what each file actually contains
 
-| Code | Meaning | Unit |
-|---|---|---|
-| `TMA` | maximum air temperature (**our target**) | °C |
-| `TMI` | minimum air temperature | °C |
-| `T`   | mean air temperature | °C |
+`meta3` and `meta4` are **not** what the earlier draft of this document claimed. There is no
+element-code dictionary file; element names come from `meta2.NAME`.
 
-`meta3.csv` is the authoritative element dictionary; `meta4.csv` decodes the quality/flag values.
-Rows carrying a flag should be inspected rather than blindly trusted — flags mark estimated,
-interpolated or suspect values.
+**`meta1.csv` — station master list.** One row *per station per siting period*, so a station that
+moved or paused appears several times:
+
+```
+WSI,GH_ID,BEGIN_DATE,END_DATE,FULL_NAME,GEOGR1,GEOGR2,ELEVATION,
+0-203-0-11514,P1PKLE01,1775-01-01T00:00Z,1993-12-31T23:59Z,Praha  Klementinum,14.4164,50.0867,190.7,
+```
+
+- `GEOGR1` = **longitude**, `GEOGR2` = **latitude** (Klementinum is 50.09 °N, 14.42 °E — the order
+  is the opposite of the usual lat/lon convention).
+- `END_DATE = 3999-12-31` marks a currently active period.
+- `FULL_NAME` can contain double spaces; Czech diacritics are UTF-8.
+
+**`meta2.csv` — element inventory.** Which element each station reports, over which span:
+
+```
+OBS_TYPE,WSI,BEGIN_DATE,END_DATE,EG_EL_ABBREVIATION,NAME,UN_DESCRIPTION,HEIGHT,SCHEDULE,
+DLY,0-20000-0-11406,1865-06-01T00:00Z,1919-12-31T23:59Z,TMA,Teplota max,°C,2,"20:00",
+```
+
+Filter `OBS_TYPE == "DLY"` and `EG_EL_ABBREVIATION == "TMA"` → **557 stations**, 259 of them still
+open. `SCHEDULE` is a quoted field containing commas — needs a real CSV parser, not `str.split(",")`.
+Two of those 557 (`0-203-0-11566`, `0-203-0-11633`) have no CSV file; every CSV file has a meta2
+entry. Don't assume the two lists match — intersect them.
+
+**`meta3.csv` — FLAG dictionary** (`EL_ABBREVIATION,FLAG,DESCRIPTION`). Decodes the `FLAG` column
+per element, e.g. `D,V,Variable`. For `TMA` the flag is almost always empty.
+
+**`meta4.csv` — QUALITY dictionary** (`FLAG2,DESCRIPTION`):
+
+| Code | Meaning |
+|---|---|
+| `0` | Good / kvalitní hodnota |
+| `1` | Suspect / podezřelá hodnota |
+| `2` | Poor / nízká kvalita, zatím nepoužívat |
+| `3` | Estimated / odhadnutá hodnota |
+| `4` | Missing / chybějící hodnota |
+| `5` | Unknown / kvalita neznámá |
+
+⚠️ Row `2` contains **unescaped commas** (`2,Poor/Hodnota s nízkou kvalitou, podezřelá, zatím
+nepoužívat,`) — the file is not valid CSV. Read it with `sep=None`/manual split on the first comma,
+or just hard-code the six codes above.
+
+**Recommended filter for the record series:** keep `QUALITY in {0, 3, 5}` (good, estimated,
+not-yet-QC'd — the last one is unavoidable for the recent tail), drop `1`, `2` and `4`. Anything
+that would set a new national record deserves a manual look regardless of its code.
+
+---
+
+## Element codes in `daily/temperature/`
+
+| Code | `meta2.NAME` | Meaning | Height |
+|---|---|---|---|
+| `TMA` | Teplota max | **maximum air temperature (our target)** | 2 m |
+| `TMI` | Teplota min | minimum air temperature | 2 m |
+| `TMInoc` | Teplota min | nocturnal minimum | 2 m |
+| `T` | Teplota | mean air temperature | 2 m |
+| `TPM` | Teplota příz | ground minimum | 0.05 m |
 
 ---
 
 ## Suggested pipeline
 
-1. `GET metadata/meta1.csv` → station list (id, name, lat/lon, elevation, active period).
-2. `GET metadata/meta2.csv` → keep stations that actually report `TMA`, note each one's date span.
-3. For each such station: `GET data/daily/temperature/dly-0-20000-0-<ID>-TMA.csv`
-   (hundreds of small files — fetch politely, cache to disk, they change rarely).
-4. Append the `recent/` JSON months after the historical cut-off date, de-duplicating on
-   `(station, date)` and preferring the historical/quality-controlled value on conflict.
-5. Filter on flags, then `groupby(date).max()` for the country-wide daily record — carry the
-   station id along (`idxmax`) so each record is attributable.
+1. `GET historical_csv/metadata/meta1.csv` → station master list (name, lat/lon, elevation, spans).
+2. `GET historical_csv/metadata/meta2.csv` → keep `OBS_TYPE=DLY, EG_EL_ABBREVIATION=TMA`.
+3. Scrape the autoindex of `historical_csv/data/daily/temperature/` and take every file matching
+   `^dly-.+-TMA\.csv$` — **do not filter on the ID prefix**. 555 files, 365 MB, cache them.
+4. Scrape `recent/data/daily/` plus `recent/data/daily/01..12/`, take `^dly-.+-\d{6}\.json$`,
+   filter rows to `ELEMENT == "TMA"`. Parse `YYYYMM` from the filename, not the directory.
+5. Concatenate; de-duplicate on `(station, date)` preferring the historical (QC'd) value.
+6. Filter on `QUALITY`, then `groupby(date)` with `idxmax` so each national daily record keeps its
+   station id — join back to `meta1` for the station name.
 
-Caveats worth handling explicitly: station networks change over time (early years have far fewer
-stations, so a "national daily maximum" is not comparable across the whole period), and station
-relocations/instrument changes show up as inhomogeneities.
-
----
-
-## Verify before building
-
-Run this from a machine with network access; it confirms the layout and prints the real CSV
-header so the parser can be written against fact rather than the notes above.
-
-```python
-import urllib.request
-
-BASE = "https://opendata.chmi.cz/meteorology/climate"
-
-def head(url, n=2000):
-    with urllib.request.urlopen(url) as r:
-        return r.read(n).decode("utf-8", "replace")
-
-# 1. does the daily-temperature index look as described?
-print(head(f"{BASE}/historical_csv/data/daily/temperature/"))
-
-# 2. what do the columns actually look like?
-print(head(f"{BASE}/historical_csv/data/daily/temperature/dly-0-20000-0-11406-TMA.csv"))
-
-# 3. metadata headers
-for m in ("meta1", "meta2", "meta3", "meta4"):
-    print(m, head(f"{BASE}/historical_csv/metadata/{m}.csv", 500), sep="\n")
-
-# 4. how does the recent tree chunk its daily files?
-print(head(f"{BASE}/recent/data/daily/"))
-```
-
-Expect semicolon-separated values and possibly a metadata preamble above the real header row
-(i.e. `pd.read_csv(..., sep=";", skiprows=N)`), and CP1250/UTF-8 encoding to check on the Czech
-station names. **(unverified — that is what step 2 above settles.)**
+**Caveats worth handling explicitly.** The station network grows enormously over time (a handful of
+stations in the 1800s vs. ~330 today), so a "national daily maximum" is *not* comparable across the
+whole period — early years understate it simply because fewer thermometers were out there. Station
+relocations and instrument changes show up as inhomogeneities. For trend analysis, prefer a fixed
+subset of long-running stations over the all-station maximum.
 
 ---
 
