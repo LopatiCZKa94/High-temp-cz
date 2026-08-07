@@ -245,7 +245,7 @@ Other properties worth asserting on:
   dead weight for this project. Don't build a join against it without checking it earns its place.
 - `TIMEFUNC`/`VTYPE` is always `20:00` for TMA.
 - Observed value range across the sampled stations: **−21.5 … 40.4 °C**. Anything outside roughly
-  −45 … 45 is a parsing error, not weather.
+  −45 … 55 is a parsing error, not weather.
 
 ---
 
